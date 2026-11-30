@@ -70,7 +70,11 @@ export async function verifyApiKey(apiKey, options = {}) {
         reason = "Key 无效或已失效（invalid_api_key）";
       } else if (e.status === 429) {
         // 配额耗尽也算有效 Key——只是当天没额度了，仍允许导入
-        return { ok: true, quota: quotaFromHeaders(e?.response?.headers), limited: true };
+        return { ok: true, quota: quotaFromHeaders(e?.response?.headers ?? e?.headers), limited: true };
+      } else if (e.status === 0 || e.status >= 500) {
+        // 站点降级时 503/524/超时很常见（实测 24h 成功率 86%）：这不能说明 Key 坏了。
+        // 打个 retryable 标记，让调用方按「未验证」处理，而不是把健康 Key 当废号丢掉。
+        return { ok: false, retryable: true, reason: `上游暂不可用（${reason}），Key 未验证` };
       }
     }
     return { ok: false, reason };

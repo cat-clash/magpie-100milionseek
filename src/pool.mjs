@@ -49,14 +49,18 @@ export function getUpstreamDispatcher() {
 
 /** 异步版：宿主只支持 import() 时用（模型表 / 用量探测这类一次性请求）。 */
 export async function ensureUpstreamDispatcher() {
+  // 已经探过就别再 import 一次：package.json 是 type:module，Node 里 `require` 恒 undefined，
+  // 1.4.0 之前失败路径不置 poolProbed，于是**每个请求**都会再 await 一次失败的 import。
+  if (poolProbed) return cachedPool;
   const sync = getUpstreamDispatcher();
   if (sync) return sync;
   try {
     const undici = await import("undici");
     cachedPool = buildAgent(undici);
-    poolProbed = true;
   } catch {
     cachedPool = undefined;
+  } finally {
+    poolProbed = true;
   }
   return cachedPool;
 }

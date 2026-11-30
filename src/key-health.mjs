@@ -20,10 +20,14 @@ const DEFAULT_FILE = join(homedir(), ".config", "magpie", "100milionseek-health.
 /** 各类失败的默认冷却时长（毫秒）；quota 走站点给的 reset_at，拿不到就等次日 UTC 0 点。 */
 export const COOLDOWN_MS = Object.freeze({
   quota: 0, // 0 = 由 resolveUntil 按 reset_at / 次日零点算
-  session: 2_000, // 429 session_limit_reached：并发槽位满，2s 后重算
+  session: 10_000, // 429 session_limit_reached：槽位按 p50 latency（29.3s）才释放，2s 等于立刻自撞
+  rate: 60_000, // 429 但既不是额度也不是并发槽位（WAF / RPM / 无 code）：分钟级冷却，绝不按日
   busy: 15_000, // 503 upstream_busy：站点过载，15s 后再说
   auth: 6 * 60 * 60_000, // 401：凭据失效，6h 内别再用它试
 });
+
+/** 账本文件的外部改动（含人工删除）最多这么久就会被看到一次。 */
+const RELOAD_MS = 3_000;
 
 /** 下次 UTC 零点（站点额度按 UTC 日重置）。 */
 function nextUtcMidnight(nowMs) {
@@ -58,10 +62,14 @@ export function createKeyHealth(opts = {}) {
   const persist = opts.persist !== false;
   /** @type {Record<string,{until:number,kind:string,fails:number,at:number}>} */
   let state = null;
+  let stateAt = 0;
 
   const load = () => {
-    if (state) return state;
+    // 3s 一次的软刷新：人工删掉/改写账本文件、或 doctor/CLI 另起进程写的状态，
+    // 运行中的插件最多 3s 就能看到（1.3.4 之前是进程内永久缓存，删了也没用）。
+    if (state && now() - stateAt < RELOAD_MS) return state;
     state = {};
+    stateAt = now();
     try {
       const raw = JSON.parse(readFileSync(file, "utf8"));
       if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -90,6 +98,7 @@ export function createKeyHealth(opts = {}) {
       const tmp = `${file}.tmp`;
       writeFileSync(tmp, JSON.stringify(load(), null, 2), "utf8");
       renameSync(tmp, file);
+      stateAt = now(); // 刚写下去的内容就是最新态，不用马上再读一遍
     } catch {
       /* 写盘失败不影响请求链路 */
     }
@@ -187,6 +196,7 @@ export function createKeyHealth(opts = {}) {
     /** 测试用：清空内存状态并重读文件 */
     reset() {
       state = null;
+      stateAt = 0;
     },
   };
 }

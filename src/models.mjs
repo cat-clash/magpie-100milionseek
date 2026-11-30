@@ -5,6 +5,7 @@
 // 缓存：进程内单例 TTL + singleflight，刷新模型列表最多每小时打一次上游。
 import {
   DEFAULT_MODEL,
+  JUDGE_MODEL,
   MODEL_CONTEXT,
   MODEL_OUTPUT,
   MODEL_LABELS,
@@ -80,6 +81,9 @@ export function parseModelList(data, opts = {}) {
   for (const m of list) {
     const id = typeof m === "string" ? m : m?.id;
     if (typeof id !== "string" || !id) continue;
+    // 硬兜底：judge 模型即便上游不再下发 endpoint 字段，也绝不能进 chat 模型表
+    // （选中它必然 400 wrong_endpoint，用户只会觉得「供应商坏了」）。
+    if (chatOnly && id === JUDGE_MODEL) continue;
     const live = typeof m === "object" && m ? m : {};
     if (chatOnly && !isChatModel(live)) continue;
     out[id] = modelEntry(id, live);
@@ -162,6 +166,10 @@ export async function cachedModelTable(options = {}) {
       base,
       modelsPath: options.modelsPath,
       apiKey,
+      // 1.4.0 修：这里以前把 proxy 整个丢了 —— 配了 proxy:"direct" 的机器上
+      // 模型表刷新仍走 HTTPS_PROXY，配了代理 URL 的机器上反而直连，
+      // 结果是「在线刷新」长期静默失败、回退静态表。
+      proxy: options.proxy,
       timeoutMs: options.timeoutMs || MODEL_LIST_TIMEOUT_MS,
       signal: options.signal,
       fetchImpl: options.fetchImpl,

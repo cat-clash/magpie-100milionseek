@@ -20,7 +20,10 @@ import {
   SESSION_RETRY_MAX_WAIT_MS,
   KEY_FAILOVER_MAX,
   BUSY_RETRY_BASE_MS,
+  BUSY_RETRY_MAX,
+  MAX_INFLIGHT,
 } from "./config.mjs";
+import { createGate, releaseOnEnd } from "./limit.mjs";
 import { apiKeyOf } from "./auth.mjs";
 import { staticModelTable, peekModelTable } from "./models.mjs";
 import {
@@ -77,6 +80,25 @@ function isModelsRequest(url) {
   return tail.endsWith(MODELS_PATH) || tail === "/models";
 }
 
+/** 生成类端点（会真的排队消耗上游槽位）：/chat/completions、/systemone、/responses。 */
+function isGenerativeRequest(url) {
+  const tail = tailOf(url);
+  return tail.endsWith("/systemone") || tail.endsWith("/responses");
+}
+
+/** 超时 / 连接类失败：语义是「上游没答」，不是服务器 500。 */
+function timeoutErrorOf(e) {
+  const err = new ApiError(errorText(e), { status: 0, cause: e });
+  const probe = `${e?.name ?? ""} ${e?.code ?? ""} ${e?.message ?? ""}`;
+  if (
+    e?.name === "TimeoutError" ||
+    /timeout|timed ?out|etimedout|und_err_(connect|headers|body)_timeout/i.test(probe)
+  ) {
+    err.timedOut = true;
+  }
+  return err;
+}
+
 /** 抹掉进来请求里可能存在的鉴权头，改用当前账号的 Key。 */
 function cleanHeaders(init) {
   const h = new Headers(init?.headers ?? undefined);
@@ -112,7 +134,9 @@ function translateError(error) {
   const message = String(error?.message ?? "");
   const bodyErr = error?.body?.error ?? error?.body ?? {};
   const headers = new Headers();
-  let finalStatus = status || 500;
+  // 上游没答（超时 / 连接断）= 504 而不是 500：宿主对 5xx 与 504 的降温策略不同，
+  // 而且 500 会让「网络抖动」看起来像「供应商坏了」。
+  let finalStatus = status || (error?.timedOut ? 504 : 502);
   let signIn = "";
   const retryRawOf = (...values) => {
     for (const v of values) {
@@ -153,6 +177,11 @@ function translateError(error) {
     headers.set("retry-after", String(Math.max(1, retryRaw)));
   } else if (status >= 500) {
     finalStatus = status;
+  }
+  if (error?.timedOut && !headers.has("retry-after")) {
+    // 没答 ≠ 全站故障：给宿主一个可重试的信号，别把它当 500 记住
+    headers.set("retry-after", "5");
+    headers.set("x-magpie-retry", "backoff");
   }
 
   const body = {
@@ -268,6 +297,21 @@ export function createFetch(getAuth, opts = {}) {
   const busyRetryBaseMs = Number.isFinite(Number(opts.busyRetryBaseMs))
     ? Math.max(1, Math.min(30_000, Math.trunc(Number(opts.busyRetryBaseMs))))
     : BUSY_RETRY_BASE_MS;
+  // 503 的重试次数（与 429 分开：饱和时 503 回得很快，多试几次几乎不会白等）
+  const busyRetryMax = Number.isFinite(Number(opts.busyRetry))
+    ? Math.max(0, Math.min(6, Math.trunc(Number(opts.busyRetry))))
+    : BUSY_RETRY_MAX;
+
+  // 插件内总并发闸。实测：站点饱和阈值在 10~24 并发之间，而且**换 Key 无效**
+  //（24 并发分散到 18 个账号照样 13×503）。所以在插件里排队，把在途压在阈值以下。
+  const gateLimitRaw = Number(opts.maxInflight);
+  const gateLimit = Number.isFinite(gateLimitRaw) ? Math.trunc(gateLimitRaw) : MAX_INFLIGHT;
+  const gate =
+    opts.gate && typeof opts.gate.acquire === "function"
+      ? opts.gate
+      : gateLimit > 0
+        ? createGate(gateLimit)
+        : null;
 
   // 429 时插件内换 Key 重发：opts.fallbackKeys(currentKey) → 其它 Key 数组
   // 由 index.mjs 从 plugin-auth.json 构造；传 null/不传 = 不换号（测试可精确控制）
@@ -313,7 +357,9 @@ export function createFetch(getAuth, opts = {}) {
     headers.set("authorization", `Bearer ${key}`);
 
     const target = /^https?:\/\//i.test(url) ? url : `${base}${url.startsWith("/") ? url : `/${url}`}`;
-    const timeoutMs = isChatRequest(url) ? CHAT_TIMEOUT_MS : VERIFY_TIMEOUT_MS;
+    // 生成类端点一律给长超时：站点 p50 latency 29.3s / p95 116s，15s 的短超时必炸
+    const timeoutMs =
+      isChatRequest(url) || isGenerativeRequest(url) ? CHAT_TIMEOUT_MS : VERIFY_TIMEOUT_MS;
     let signal;
     try {
       signal = timeoutSignal(timeoutMs, externalSignal);
@@ -327,7 +373,10 @@ export function createFetch(getAuth, opts = {}) {
       body = dropToolsFromBody(body, dropRules);
     }
     const reqInit = { ...init, headers, signal };
-    if (body !== init?.body) reqInit.body = body;
+    if (body !== init?.body) {
+      reqInit.body = body;
+      headers.delete("content-length"); // 裁过工具还留着旧长度 → 上游会挂住/400
+    }
     // 同步拿共享连接池；第一次拿不到就异步补一次（本次仍走运行时默认池）
     let dispatcher = opts.dispatcher ?? getUpstreamDispatcher();
     if (!dispatcher) dispatcher = await ensureUpstreamDispatcher();
@@ -342,18 +391,60 @@ export function createFetch(getAuth, opts = {}) {
     let res;
     const replayable = isReplayableBody(body ?? init?.body);
     const canRetrySession = replayable && sessionRetryMax > 0;
+    const canRetryBusy = replayable && busyRetryMax > 0;
     const canFailoverKey = replayable && keyFailoverMax > 0 && Boolean(fallbackKeys);
+    const gateOn = Boolean(gate) && (isChatRequest(url) || isGenerativeRequest(url));
     const triedKeys = new Set([key]);
     let sessionAttempt = 0;
     let busyAttempt = 0;
     let keyAttempt = 0;
+    // 并发闸槽位：成功后挂到响应流结束再释放（流式请求的在途时长 = 整个生成时长），
+    // 失败 / 换号路径立刻释放，绝不让槽位泄漏。
+    let releaseSlot = null;
+    const dropSlot = () => {
+      const fn = releaseSlot;
+      releaseSlot = null;
+      if (!fn) return;
+      try {
+        fn();
+      } catch {
+        /* ignore */
+      }
+    };
+    /** 换一把没试过的 Key；池子顺序由 key-pool 给（健康的在前，冷却的在后）。 */
+    const failoverKey = () => {
+      if (!canFailoverKey || keyAttempt >= keyFailoverMax) return null;
+      const pool = fallbackKeys(currentKey);
+      const nextKey = Array.isArray(pool)
+        ? pool.find((candidate) => typeof candidate === "string" && candidate && !triedKeys.has(candidate))
+        : null;
+      if (!nextKey) return null;
+      triedKeys.add(nextKey);
+      currentKey = nextKey;
+      keyAttempt += 1;
+      sessionAttempt = 0; // 新账号有它自己的重试额度与并发槽位
+      busyAttempt = 0;
+      headers.set("authorization", `Bearer ${nextKey}`); // reqInit.headers 是同一个对象
+      return nextKey;
+    };
+
     for (;;) {
+      // 先在插件里排队拿槽位，再打上游：站点饱和时会秒回 503，排队比撞 503 划算得多
+      if (gateOn) {
+        try {
+          releaseSlot = await gate.acquire(externalSignal);
+        } catch (e) {
+          if (isAbort(e) || externalSignal?.aborted) throw abortError();
+          throw e;
+        }
+      }
       try {
         res = await upstreamFetch(target, reqInit);
       } catch (e) {
+        dropSlot();
         if (isAbort(e) && externalSignal?.aborted) throw abortError();
         timing?.finish(path, 0);
-        return translateError(new ApiError(errorText(e), { status: 0, cause: e }));
+        return translateError(timeoutErrorOf(e));
       }
       if (res?.ok) break;
 
@@ -388,14 +479,24 @@ export function createFetch(getAuth, opts = {}) {
       if (res?.status === 401) err.signIn = "expired";
 
       if (err.status === 401) {
-        // 凭据失效：把账号记进冷却，别再拿它反复试（换号逻辑不处理 401，401 是账号本身废了）
+        // 凭据失效：记账，然后**先把这次请求救回来** —— 池子里还有活号就别直接甩 401
         noteFailure(currentKey, "auth");
+        if (failoverKey()) {
+          dropSlot();
+          continue;
+        }
       } else if (err.status === 429 && !externalSignal?.aborted) {
         if (isSessionLimited(err)) {
-          // ① 同账号短退避：并发槽位满（每账号 5 并发），等一下通常就有位置
+          // ① 并发槽位满（每账号 5）：另一把 Key 是独立的 5 个槽位 —— 先换号，比干等快
+          if (failoverKey()) {
+            dropSlot();
+            continue;
+          }
+          // ② 没号可换才退避（实测槽位要几十秒才释放，250ms 那种退避等于没退）
           if (canRetrySession && sessionAttempt < sessionRetryMax) {
             const wait = retryWaitMs(sessionAttempt);
             sessionAttempt += 1;
+            dropSlot();
             try {
               await sleepMs(wait, externalSignal);
             } catch {
@@ -403,38 +504,33 @@ export function createFetch(getAuth, opts = {}) {
             }
             continue;
           }
-          // 槽位真挤：记 2s 冷却，让后续请求别一上来又撞它
           noteFailure(currentKey, "session", { retryAfterSec: err.retryAfterHeader });
         } else {
-          // 日额度耗尽：冷却到站点给的 reset_at（拿不到就次日 UTC 0 点）
-          noteFailure(currentKey, "quota", {
-            resetAt: parsed?.error?.reset_at ?? parsed?.reset_at,
-            retryAfterSec: err.retryAfterHeader ?? parsed?.error?.retry_after_s,
-          });
-        }
-        // ② 换一把 Key 重发：不依赖 magpie 宿主认不认 x-magpie-failover。
-        //    session 类重试已耗尽、日额度直接耗尽（daily_quota_exceeded，不等 reset）
-        //    —— 都换号，另一把 Key 是独立的额度与并发槽位。
-        if (canFailoverKey && keyAttempt < keyFailoverMax) {
-          const pool = fallbackKeys(currentKey);
-          const nextKey = Array.isArray(pool)
-            ? pool.find((candidate) => typeof candidate === "string" && candidate && !triedKeys.has(candidate))
-            : null;
-          if (nextKey) {
-            triedKeys.add(nextKey);
-            currentKey = nextKey;
-            keyAttempt += 1;
-            sessionAttempt = 0; // 新账号给它自己的重试额度
-            headers.set("authorization", `Bearer ${nextKey}`); // reqInit.headers 是同一个对象
+          // 只有「额度类」429 才记「冷却到 reset_at」。WAF / RPM / HTML / 无 code 的 429
+          // 一律分钟级冷却 —— 否则一把当天还有额度的健康号会被记成「冷却到次日 0 点」，
+          // 池子越用越小，最后全败 → 宿主把 provider 置 off（「动不动限流、不可用」的根源）。
+          const quotaLike = /quota|exceeded|limit_reached|free[-_ ]?models/i.test(
+            `${err.code} ${err.message}`
+          );
+          if (quotaLike) {
+            noteFailure(currentKey, "quota", {
+              resetAt: parsed?.error?.reset_at ?? parsed?.reset_at,
+              retryAfterSec: err.retryAfterHeader ?? parsed?.error?.retry_after_s,
+            });
+          } else {
+            noteFailure(currentKey, "rate", { retryAfterSec: err.retryAfterHeader });
+          }
+          if (failoverKey()) {
+            dropSlot();
             continue;
           }
         }
       } else if (err.status === 503 && isUpstreamBusy(err) && !externalSignal?.aborted) {
-        // ① 同账号退避：站点过载（实测 ≤5 并发也随机吃到 503 upstream_busy，retry-after:20）。
-        //    不用等满 20s：按 5s 基准翻倍等，等的同时别的请求会消化掉队列。
-        if (canRetrySession && busyAttempt < sessionRetryMax) {
+        // 饱和时 503 回得很快（实测 0.6~8s）：短退避 + 多次尝试，比一次就透出划算
+        if (canRetryBusy && busyAttempt < busyRetryMax) {
           const base = busyRetryBaseMs * 2 ** busyAttempt;
           busyAttempt += 1;
+          dropSlot();
           try {
             await sleepMs(base + Math.round(base * 0.2 * (Math.random() * 2 - 1)), externalSignal);
           } catch {
@@ -442,25 +538,15 @@ export function createFetch(getAuth, opts = {}) {
           }
           continue;
         }
-        // 退避也没用：记 15s 冷却（站点建议 20s，取一半避免过度保守）
-        noteFailure(currentKey, "busy", { retryAfterSec: err.retryAfterHeader });
-        // ② 换 Key：另一把 Key 可能正打在不忙的节点上（无粘性，值得一试）。
-        if (canFailoverKey && keyAttempt < keyFailoverMax) {
-          const pool = fallbackKeys(currentKey);
-          const nextKey = Array.isArray(pool)
-            ? pool.find((candidate) => typeof candidate === "string" && candidate && !triedKeys.has(candidate))
-            : null;
-          if (nextKey) {
-            triedKeys.add(nextKey);
-            currentKey = nextKey;
-            keyAttempt += 1;
-            busyAttempt = 0;
-            headers.set("authorization", `Bearer ${nextKey}`);
-            continue;
-          }
+        // 过载是**全站**属性，不写进单账号账本 —— 否则 18 把 Key 会被逐个记冷却，
+        // usage 卡片稳定显示「池 0/18 可用」，而账号其实全是好的。
+        if (failoverKey()) {
+          dropSlot();
+          continue;
         }
       }
 
+      dropSlot();
       timing?.finish(path, res?.status ?? 0);
       return translateError(err);
     }
@@ -487,7 +573,11 @@ export function createFetch(getAuth, opts = {}) {
       quotaHeadersInto(outHeaders, res.headers);
     }
 
-    const outBody = timing ? tapStream(res.body, timing) : res.body;
+    // 槽位不在这里释放：挂到响应流结束（读空 / 出错 / 被取消）才算上游真的做完
+    const slotToRelease = releaseSlot;
+    releaseSlot = null;
+    const tapped = timing ? tapStream(res.body, timing) : res.body;
+    const outBody = slotToRelease ? releaseOnEnd(tapped, slotToRelease) : tapped;
     const out = new Response(outBody, { status: res.status, statusText: res.statusText, headers: outHeaders });
     // 只打点不等待：body 还没消费完，finish 由 tapStream 在流结束时输出总耗时
     return out;

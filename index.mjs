@@ -42,6 +42,7 @@ import {
   uidOf,
 } from "./src/auth.mjs";
 import { createFetch } from "./src/relay.mjs";
+import { createGate } from "./src/limit.mjs";
 import { createKeyPool } from "./src/key-pool.mjs";
 import { createKeyHealth } from "./src/key-health.mjs";
 import {
@@ -117,6 +118,21 @@ function readOptions(raw = {}) {
       CLAMP.sessionRetry[1],
       DEFAULTS.sessionRetry
     ),
+    // 503 站点过载时的重试次数与退避基准（饱和时 503 回得很快，多试几次很划算）
+    busyRetry: clampInt(raw.busyRetry, CLAMP.busyRetry[0], CLAMP.busyRetry[1], DEFAULTS.busyRetry),
+    busyRetryBaseMs: clampInt(
+      raw.busyRetryBaseMs,
+      CLAMP.busyRetryBaseMs[0],
+      CLAMP.busyRetryBaseMs[1],
+      DEFAULTS.busyRetryBaseMs
+    ),
+    // 插件内在途请求上限：站点饱和阈值实测 10~24 并发，且换 Key 无效 → 默认压到 8
+    maxInflight: clampInt(
+      raw.maxInflight,
+      CLAMP.maxInflight[0],
+      CLAMP.maxInflight[1],
+      DEFAULTS.maxInflight
+    ),
     // 429 时插件内换 Key 重发（不依赖宿主是否认识 x-magpie-failover）
     keyFailover: raw.keyFailover !== false,
   };
@@ -153,6 +169,11 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
   const keyPool = opts.keyFailover ? createKeyPool(provider, { healthFile: opts.healthFile }) : null;
   const fallbackKeysFor = (currentKey) => keyPool?.candidates(currentKey) ?? [];
 
+  // 1.4.0：插件内总并发闸（整个 provider 共用一个，18 个账号共享这 8 个槽位）。
+  // 实测站点饱和判定在 10~24 并发之间且**换 Key 无效** → 在这里排队，比撞 503 划算。
+  const gate = opts.maxInflight > 0 ? createGate(opts.maxInflight) : null;
+  if (gate) log(`并发闸已启用：在途上限 ${opts.maxInflight}`);
+
   // loader 的 fetch 只创建一次，后续所有请求复用同一闭包。
   // 按 getAuth 函数引用缓存：宿主给每个账号传不同 getAuth 时不会串号；
   // 宿主对同一账号重复调用时仍然复用同一个 fetch 闭包。
@@ -168,6 +189,9 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
         dropTools: opts.dropTools,
         proxy: opts.proxy,
         sessionRetry: opts.sessionRetry,
+        busyRetry: opts.busyRetry,
+        busyRetryBaseMs: opts.busyRetryBaseMs,
+        gate,
         keyFailover: opts.keyFailover,
         fallbackKeys: fallbackKeysFor,
         health: keyPool?.health,
@@ -236,12 +260,14 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
       const base = await usageFor(getAuth)();
       // 1.3.3：把账号池概览拼进 plan 文案（宿主只显示这一个字段），
       // 让用户一眼看到「18 把里还有几把能用」，而不用去翻 CLI。
+      // 1.4.0：**不能就地改** base —— cache.mjs 缓存的是同一个对象，改一次就多挂一段
+      // 「· 池 N/N 可用」，刷几次额度就变成一长串。
       if (keyPool) {
         try {
           const s = keyPool.summary();
           if (s.total > 1) {
             const usable = Math.max(0, s.total - s.cooling);
-            base.plan = `${base.plan || "100 Million Seek"} · 池 ${usable}/${s.total} 可用`;
+            return { ...base, plan: `${base.plan || "100 Million Seek"} · 池 ${usable}/${s.total} 可用` };
           }
         } catch {
           /* 概览失败不影响额度本身 */

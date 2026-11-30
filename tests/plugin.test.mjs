@@ -528,14 +528,22 @@ test("429 换 Key：第一把 Key 撞日额度，插件内换第二把，宿主�
   assert.deepEqual(seen, [KEY_A.slice(-8), KEY_B.slice(-8)]);
 });
 
-test("429 换 Key：同账号重试耗尽才换；新账号自己也有独立重试额度", async () => {
+test("429 session_limit：先换号（每号独立槽位），没号可换才在同账号上退避", async () => {
   const { createFetch } = _internal;
   const seen = [];
+  let bAttempts = 0;
   const fakeFetch = async (url, init = {}) => {
     const auth = String(init?.headers?.get?.("authorization") ?? "");
     seen.push(auth.slice(-8));
-    // 前两次都是 A 且撞限；换到 B 之后才 200 —— 这样才需要「A 的重试额度用完 → 换号」
     if (auth.includes(KEY_A.slice(-8))) {
+      return new Response(JSON.stringify({ error: { message: "busy", code: "session_limit_reached" } }), {
+        status: 429,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    bAttempts += 1;
+    // B 第一次也挤：换到新号之后它还有自己的重试额度
+    if (bAttempts === 1) {
       return new Response(JSON.stringify({ error: { message: "busy", code: "session_limit_reached" } }), {
         status: 429,
         headers: { "content-type": "application/json" },
@@ -553,8 +561,11 @@ test("429 换 Key：同账号重试耗尽才换；新账号自己也有独立重
   });
   const res = await fetchFn("https://100milionseek.top/v1/chat/completions", { method: "POST", body: "{}" });
   assert.equal(res.status, 200);
-  assert.equal(seen.length, 3, "A 试 2 次（1 次重试）→ 换 B");
-  assert.equal(seen[2], KEY_B.slice(-8));
+  assert.deepEqual(
+    seen,
+    [KEY_A.slice(-8), KEY_B.slice(-8), KEY_B.slice(-8)],
+    "A 撞槽位立刻换 B（不在 A 上干等）；B 的第一次 429 用它自己的重试额度救回"
+  );
 });
 
 test("429 换 Key：keyFailover:false / 不可重放 body 时都不换号", async () => {
@@ -601,11 +612,12 @@ test("503 upstream_busy（站点过载）：先退避重试，仍失败换 Key�
       headers: { "content-type": "application/json" },
     });
   };
-  // busyRetryBaseMs 收小让测试跑得快；sessionRetry=1 → A 退避重试 1 次仍 503 → 换 B
+  // busyRetryBaseMs 收小让测试跑得快；busyRetry=1 → A 退避重试 1 次仍 503 → 换 B
   const fetchFn = createFetch(() => authBody(KEY_A), {
     fetchImpl: fakeFetch,
     fallbackKeys: () => [KEY_B],
     busyRetryBaseMs: 10,
+    busyRetry: 1,
     sessionRetry: 1,
   });
   const res = await fetchFn("https://100milionseek.top/v1/chat/completions", { method: "POST", body: "{}" });
@@ -702,9 +714,12 @@ test("Key 健康：冷却到期自动失效；不同 kind 用不同时长", asyn
   clock += 20_001;
   assert.equal(health.isCooling("hms-aaa111bbb222"), false, "到期即自动失效，无需清理");
 
-  // session 类只冷 2s
+  // session 类冷 10s（槽位按站点 p50 latency 29s 才释放，2s 冷却等于立刻自撞）
   const s = health.markFailure("hms-bbb222ccc333", "session", {});
-  assert.equal(s, clock + 2_000);
+  assert.equal(s, clock + 10_000);
+  // rate 类（WAF/RPM/无 code 的 429）冷 60s —— 绝不能按日冷却
+  const r = health.markFailure("hms-ddd444eee555", "rate", {});
+  assert.equal(r, clock + 60_000);
   // auth 类冷 6h
   const a = health.markFailure("hms-ccc333ddd444", "auth", {});
   assert.equal(a, clock + 6 * 3600_000);
@@ -762,14 +777,14 @@ test("relay × 健康账本：429 额度耗尽会记账（成功换号不会误�
   assert.equal(health.isCooling(KEY_B), false, "换号成功不能把 B 记成冷却");
 });
 
-test("relay × 健康账本：503 upstream_busy 记短冷却；2xx 会清掉自己的记录", async () => {
+test("relay × 健康账本：503 过载不记到单账号账本；2xx 会清掉自己的记录", async () => {
   const { createFetch, createKeyHealth } = _internal;
   const { mkdtempSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const health = createKeyHealth({ file: join(mkdtempSync(join(tmpdir(), "hms-relay-busy-")), "h.json") });
 
-  // 全忙：重试与换号都失败 → 最终 503，currentKey 被记 busy
+  // 全忙：重试与换号都失败 → 最终 503
   const alwaysBusy = async () =>
     new Response(JSON.stringify({ error: { message: "busy", code: "upstream_busy" } }), {
       status: 503,
@@ -779,11 +794,13 @@ test("relay × 健康账本：503 upstream_busy 记短冷却；2xx 会清掉自�
     fetchImpl: alwaysBusy,
     health,
     busyRetryBaseMs: 1,
+    busyRetry: 1,
     sessionRetry: 0,
     fallbackKeys: () => [],
   });
   assert.equal((await f1("https://100milionseek.top/v1/chat/completions", { method: "POST", body: "{}" })).status, 503);
-  assert.equal(health.isCooling(KEY_A), true, "过载后应记冷却");
+  // 站点过载是全站属性：记到单账号账本会让 18 把 Key 被逐个冷却、usage 显示「池 0/18 可用」
+  assert.equal(health.isCooling(KEY_A), false, "过载不该把健康账号记成冷却");
 
   // 之后成功一次 → 记录被清
   const f2 = createFetch(() => authBody(KEY_A), {

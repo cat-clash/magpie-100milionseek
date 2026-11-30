@@ -3,7 +3,7 @@
 
 export const PROVIDER = "hms";
 export const PROVIDER_NAME = "100 Million Seek";
-export const VERSION = "1.3.4";
+export const VERSION = "1.4.0";
 
 // ---- 上游端点（base 固定，不提供自定义入口）---------------------------------
 export const BASE = "https://100milionseek.top/v1";
@@ -49,13 +49,23 @@ export const CHAT_ENDPOINT_RE = /(^|\/)chat\/completions$/;
 // 就空出来。把这次 429 直接甩给宿主，宿主只会记一次限流并把整个供应商降温 —— 所以
 // 先在自己这里等一等再打一次，宿主基本看不到 429。
 export const SESSION_RETRY_MAX = 2; // 最多重试 2 次（共 3 次尝试）
-export const SESSION_RETRY_BASE_MS = 250; // 250ms → 500ms，叠加 ±20% jitter
-export const SESSION_RETRY_MAX_WAIT_MS = 3_000; // 单次等待上限，避免把流卡成假死
+// 2026-12-01 实测：站点 p50 latency 29.3s，槽位要几十秒才释放 —— 250ms 退避等于没退。
+// 先换号（另一把 Key 是独立槽位），换不到才退避；退避按 2s 起步。
+export const SESSION_RETRY_BASE_MS = 2_000; // 2s → 4s，叠加 ±20% jitter
+export const SESSION_RETRY_MAX_WAIT_MS = 10_000; // 单次等待上限，避免把流卡成假死
 
-// ---- 503 upstream_busy（站点过载）------------------------------------------
-// 2026-11-27 真机实测：过载时即使 ≤5 并发也随机吃到 503 upstream_busy，
-// retry-after: 20。等满 20s 太拖；按 5s 基准退避（1x → 2x），配合换号基本能过。
-export const BUSY_RETRY_BASE_MS = 5_000;
+// ---- 503 upstream_busy / upstream_saturated（站点过载）-----------------------
+// 2026-12-01 实测：饱和时 503 回得**很快**（0.6~8s），不是 retry-after:20 那种长等；
+// 且饱和是出口级/站点级的 —— 24 并发分散到 18 个账号照样 13×503。
+// 所以策略是「短退避 + 多试」而不是「长时间等」：2s → 4s → 8s，最多 3 次。
+export const BUSY_RETRY_BASE_MS = 2_000;
+export const BUSY_RETRY_MAX = 3;
+
+// ---- 插件内总并发闸 --------------------------------------------------------
+// 实测阈值：单账号 10 并发全 200；24 并发（18 个账号）开始大面积 503/524。
+// 默认 8：压在阈值以下，多余请求在插件里排队（宿主只会看到「慢」，不会看到 503）。
+// 0 = 关掉（完全交给宿主与站点）。可用 options.maxInflight 调整。
+export const MAX_INFLIGHT = 8;
 
 // ---- 429 时在插件内换 Key（不依赖 magpie 是否认识 x-magpie-failover）----------
 // 同账号重试仍失败 / 日额度耗尽时，拿本供应商池子里的另一把 Key 重发一次。
@@ -108,6 +118,9 @@ export const DEFAULTS = {
   proxy: "", // ""=跟随环境变量；"direct"=强制直连（Bun proxy:false）；或 "http://127.0.0.1:7897"
   dropTools: [], // 转发层从请求里裁掉的工具名（精确名或 "前缀*"），减小 prefill
   sessionRetry: SESSION_RETRY_MAX, // 429 并发限流时插件内重试次数（0 = 关掉，直接甩给宿主）
+  busyRetry: BUSY_RETRY_MAX, // 503 过载时插件内重试次数
+  busyRetryBaseMs: BUSY_RETRY_BASE_MS, // 503 退避基准（翻倍）
+  maxInflight: MAX_INFLIGHT, // 插件内在途请求上限（0 = 关掉并发闸）
   keyFailover: true, // 429 时在插件内换另一把 Key 重发（不依赖宿主轮转）
 };
 
@@ -119,6 +132,9 @@ export const CLAMP = {
   importMax: [1, 1000],
   providerIdPrefix: 40,
   sessionRetry: [0, 5],
+  busyRetry: [0, 6],
+  busyRetryBaseMs: [500, 30_000],
+  maxInflight: [0, 64],
 };
 
 // 供应商 id 只能含小写字母、数字、连字符

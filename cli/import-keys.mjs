@@ -175,7 +175,11 @@ async function main() {
       continue;
     }
     if (opt.verify) {
-      const check = await verifyApiKey(key, { proxy: options.proxy });
+      // 1.4.0 修：这里以前写的是 `options.proxy`（未定义变量）→ 默认 --verify 导入
+      // 第一个 Key 就 ReferenceError 崩进程；而且 `"direct"` 是模式词，不是代理地址，
+      // 直接传给 fetch 的 proxy 字段会被当成主机名。
+      const proxyOpt = opt.proxy === "direct" ? false : opt.proxy || undefined;
+      const check = await verifyApiKey(key, { proxy: proxyOpt, timeoutMs: 20_000 });
       if (!check.ok) {
         results.push({ key, status: "invalid", reason: check.reason });
         continue;
