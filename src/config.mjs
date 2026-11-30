@@ -3,7 +3,7 @@
 
 export const PROVIDER = "hms";
 export const PROVIDER_NAME = "100 Million Seek";
-export const VERSION = "1.4.0";
+export const VERSION = "1.4.1";
 
 // ---- 上游端点（base 固定，不提供自定义入口）---------------------------------
 export const BASE = "https://100milionseek.top/v1";
@@ -67,6 +67,11 @@ export const BUSY_RETRY_MAX = 3;
 // 0 = 关掉（完全交给宿主与站点）。可用 options.maxInflight 调整。
 export const MAX_INFLIGHT = 8;
 
+// 排队超过这么久就放行（超发），别让宿主先把请求掐死：
+// 2026-12-01 实测 24 并发经网关、闸 8 时，队尾请求在 154s 被宿主掐成 fetch failed。
+// 45s 之后还没有槽位，就让它去打一次（撞 503 也能快速失败，比被掐死强）。
+export const QUEUE_MAX_WAIT_MS = 45_000;
+
 // ---- 429 时在插件内换 Key（不依赖 magpie 是否认识 x-magpie-failover）----------
 // 同账号重试仍失败 / 日额度耗尽时，拿本供应商池子里的另一把 Key 重发一次。
 // 0 = 关掉（只靠宿主轮转）；默认 2 —— 多试两把基本能绕开单账号的拥挤与额度耗尽。
@@ -121,6 +126,7 @@ export const DEFAULTS = {
   busyRetry: BUSY_RETRY_MAX, // 503 过载时插件内重试次数
   busyRetryBaseMs: BUSY_RETRY_BASE_MS, // 503 退避基准（翻倍）
   maxInflight: MAX_INFLIGHT, // 插件内在途请求上限（0 = 关掉并发闸）
+  queueMaxWaitMs: QUEUE_MAX_WAIT_MS, // 排队超过这么久就放行（超发），避免被宿主掐断
   keyFailover: true, // 429 时在插件内换另一把 Key 重发（不依赖宿主轮转）
 };
 
@@ -135,6 +141,7 @@ export const CLAMP = {
   busyRetry: [0, 6],
   busyRetryBaseMs: [500, 30_000],
   maxInflight: [0, 64],
+  queueMaxWaitMs: [0, 300_000],
 };
 
 // 供应商 id 只能含小写字母、数字、连字符

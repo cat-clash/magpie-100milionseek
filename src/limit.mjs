@@ -14,15 +14,15 @@ import { abortError } from "./http.mjs";
 
 /**
  * @param {number} maxInflight 同时在途的请求上限
- * @returns {{acquire:(signal?:AbortSignal)=>Promise<()=>void>, stats:object, setLimit:(n:number)=>void}}
+ * @returns {{acquire:(signal?:AbortSignal, opts?:{maxWaitMs?:number})=>Promise<()=>void>, stats:object, setLimit:(n:number)=>void}}
  */
 export function createGate(maxInflight) {
   const clamp = (n) => Math.max(1, Math.min(64, Math.trunc(Number(n) || 1)));
   let limit = clamp(maxInflight);
   let active = 0;
-  /** @type {{resolve:Function,reject:Function,signal?:AbortSignal,onAbort?:Function}[]} */
+  /** @type {{resolve:Function,reject:Function,signal?:AbortSignal,onAbort?:Function,timer?:any,overCommit?:boolean}[]} */
   const queue = [];
-  const stats = { limit, active: 0, queued: 0, served: 0, aborted: 0 };
+  const stats = { limit, active: 0, queued: 0, served: 0, aborted: 0, overcommitted: 0 };
 
   const syncStats = () => {
     stats.limit = limit;
@@ -43,7 +43,26 @@ export function createGate(maxInflight) {
 
   function grant(entry) {
     active += 1;
+    if (entry.timer) clearTimeout(entry.timer);
     if (entry.onAbort) entry.signal?.removeEventListener?.("abort", entry.onAbort);
+    syncStats();
+    entry.resolve(makeRelease());
+  }
+
+  /**
+   * 排队超过 maxWaitMs 就**放行**（超发一个，不再守 limit）。
+   * 为什么：站点慢（p50 30s）时，守着 limit 会让队尾请求在外面等上百秒，
+   * 宿主自己会先掐断（2026-12-01 实测：24 并发经网关，14 个在 154s 被掐成 fetch failed）。
+   * 宁可超发一个、让它去撞一次 503（快速失败），也不要拖到被宿主掐死。
+   */
+  function overCommit(entry) {
+    if (entry.timer) clearTimeout(entry.timer);
+    if (entry.onAbort) entry.signal?.removeEventListener?.("abort", entry.onAbort);
+    const i = queue.indexOf(entry);
+    if (i >= 0) queue.splice(i, 1);
+    // 超发也真的算一个在途：请求确实发出去了，释放时同样要减回来
+    active += 1;
+    stats.overcommitted += 1;
     syncStats();
     entry.resolve(makeRelease());
   }
@@ -63,15 +82,17 @@ export function createGate(maxInflight) {
 
   return {
     stats,
-    /** 排队拿槽位；取消时抛 AbortError。 */
-    acquire(signal) {
+    /** 排队拿槽位；取消时抛 AbortError。maxWaitMs>0 时排队超时改为放行（超发）。 */
+    acquire(signal, opts = {}) {
       if (signal?.aborted) return Promise.reject(abortError());
+      const maxWaitMs = Math.max(0, Math.trunc(Number(opts?.maxWaitMs) || 0));
       return new Promise((resolve, reject) => {
-        const entry = { resolve, reject, signal, onAbort: null };
+        const entry = { resolve, reject, signal, onAbort: null, timer: null };
         if (signal?.addEventListener) {
           entry.onAbort = () => {
             const i = queue.indexOf(entry);
             if (i >= 0) queue.splice(i, 1);
+            if (entry.timer) clearTimeout(entry.timer);
             stats.aborted += 1;
             syncStats();
             reject(abortError());
@@ -81,6 +102,14 @@ export function createGate(maxInflight) {
         queue.push(entry);
         syncStats();
         pump();
+        // 还排在队里（没被 grant / abort）才挂超时放行
+        if (maxWaitMs > 0 && queue.includes(entry)) {
+          entry.timer = setTimeout(() => {
+            if (queue.includes(entry)) overCommit(entry);
+          }, maxWaitMs);
+          // 别让这个定时器把宿主的事件循环吊着（Node 的 test runner 会等它）
+          entry.timer?.unref?.();
+        }
       });
     },
     /** 运行时调整上限（≥1）；调大后会把排队中的请求放进去。 */

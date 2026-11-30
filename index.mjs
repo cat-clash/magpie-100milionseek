@@ -17,6 +17,7 @@
 import {
   PROVIDER,
   PROVIDER_NAME,
+  VERSION,
   BASE,
   SDK,
   DOCS_URL,
@@ -43,6 +44,24 @@ import {
 } from "./src/auth.mjs";
 import { createFetch } from "./src/relay.mjs";
 import { createGate } from "./src/limit.mjs";
+
+/**
+ * 进程级并发闸单例（按 providerId + 上限做 key）。
+ * 宿主可能对同一个 provider 多次调用插件工厂（历史上见过「每个账号一次 loader」的形态），
+ * 闸必须跨实例共享 —— 否则 18 个实例各 8 个槽位 = 144 并发，等于没闸。
+ */
+const sharedGates = new Map();
+function sharedGateFor(providerId, limit) {
+  const n = Math.trunc(Number(limit) || 0);
+  if (n <= 0) return null;
+  const key = `${providerId}::${n}`;
+  let gate = sharedGates.get(key);
+  if (!gate) {
+    gate = createGate(n);
+    sharedGates.set(key, gate);
+  }
+  return gate;
+}
 import { createKeyPool } from "./src/key-pool.mjs";
 import { createKeyHealth } from "./src/key-health.mjs";
 import {
@@ -133,6 +152,13 @@ function readOptions(raw = {}) {
       CLAMP.maxInflight[1],
       DEFAULTS.maxInflight
     ),
+    // 排队超过这么久就放行（超发），免得队尾被宿主先掐断
+    queueMaxWaitMs: clampInt(
+      raw.queueMaxWaitMs,
+      CLAMP.queueMaxWaitMs[0],
+      CLAMP.queueMaxWaitMs[1],
+      DEFAULTS.queueMaxWaitMs
+    ),
     // 429 时插件内换 Key 重发（不依赖宿主是否认识 x-magpie-failover）
     keyFailover: raw.keyFailover !== false,
   };
@@ -169,10 +195,10 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
   const keyPool = opts.keyFailover ? createKeyPool(provider, { healthFile: opts.healthFile }) : null;
   const fallbackKeysFor = (currentKey) => keyPool?.candidates(currentKey) ?? [];
 
-  // 1.4.0：插件内总并发闸（整个 provider 共用一个，18 个账号共享这 8 个槽位）。
+  // 1.4.0：插件内总并发闸（进程级单例，18 个账号共享这 8 个槽位）。
   // 实测站点饱和判定在 10~24 并发之间且**换 Key 无效** → 在这里排队，比撞 503 划算。
-  const gate = opts.maxInflight > 0 ? createGate(opts.maxInflight) : null;
-  if (gate) log(`并发闸已启用：在途上限 ${opts.maxInflight}`);
+  const gate = sharedGateFor(provider, opts.maxInflight);
+  if (gate) log(`并发闸已启用：在途上限 ${opts.maxInflight} · 排队超时 ${opts.queueMaxWaitMs}ms 放行`);
 
   // loader 的 fetch 只创建一次，后续所有请求复用同一闭包。
   // 按 getAuth 函数引用缓存：宿主给每个账号传不同 getAuth 时不会串号；
@@ -192,6 +218,7 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
         busyRetry: opts.busyRetry,
         busyRetryBaseMs: opts.busyRetryBaseMs,
         gate,
+        queueMaxWaitMs: opts.queueMaxWaitMs,
         keyFailover: opts.keyFailover,
         fallbackKeys: fallbackKeysFor,
         health: keyPool?.health,
@@ -262,18 +289,17 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
       // 让用户一眼看到「18 把里还有几把能用」，而不用去翻 CLI。
       // 1.4.0：**不能就地改** base —— cache.mjs 缓存的是同一个对象，改一次就多挂一段
       // 「· 池 N/N 可用」，刷几次额度就变成一长串。
+      // 1.4.1：带上版本号 —— 这样「运行中的宿主到底加载了哪个版本」在 GUI / CLI 里直接可读。
+      let plan = `${base.plan || "100 Million Seek"} · v${VERSION}`;
       if (keyPool) {
         try {
           const s = keyPool.summary();
-          if (s.total > 1) {
-            const usable = Math.max(0, s.total - s.cooling);
-            return { ...base, plan: `${base.plan || "100 Million Seek"} · 池 ${usable}/${s.total} 可用` };
-          }
+          if (s.total > 1) plan += ` · 池 ${Math.max(0, s.total - s.cooling)}/${s.total} 可用`;
         } catch {
           /* 概览失败不影响额度本身 */
         }
       }
-      return base;
+      return { ...base, plan };
     },
 
     // Magpie 宿主 importFiles 契约：auth.import(texts, { signal }) 返回

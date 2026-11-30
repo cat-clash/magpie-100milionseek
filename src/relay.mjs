@@ -22,6 +22,7 @@ import {
   BUSY_RETRY_BASE_MS,
   BUSY_RETRY_MAX,
   MAX_INFLIGHT,
+  QUEUE_MAX_WAIT_MS,
 } from "./config.mjs";
 import { createGate, releaseOnEnd } from "./limit.mjs";
 import { apiKeyOf } from "./auth.mjs";
@@ -312,6 +313,10 @@ export function createFetch(getAuth, opts = {}) {
       : gateLimit > 0
         ? createGate(gateLimit)
         : null;
+  // 排队多久还没槽位就放行（超发）：站点慢的时候，守在闸里等会被宿主先掐断
+  const queueMaxWaitMs = Number.isFinite(Number(opts.queueMaxWaitMs))
+    ? Math.max(0, Math.min(300_000, Math.trunc(Number(opts.queueMaxWaitMs))))
+    : QUEUE_MAX_WAIT_MS;
 
   // 429 时插件内换 Key 重发：opts.fallbackKeys(currentKey) → 其它 Key 数组
   // 由 index.mjs 从 plugin-auth.json 构造；传 null/不传 = 不换号（测试可精确控制）
@@ -432,7 +437,7 @@ export function createFetch(getAuth, opts = {}) {
       // 先在插件里排队拿槽位，再打上游：站点饱和时会秒回 503，排队比撞 503 划算得多
       if (gateOn) {
         try {
-          releaseSlot = await gate.acquire(externalSignal);
+          releaseSlot = await gate.acquire(externalSignal, { maxWaitMs: queueMaxWaitMs });
         } catch (e) {
           if (isAbort(e) || externalSignal?.aborted) throw abortError();
           throw e;

@@ -250,6 +250,32 @@ test("健康账本：外部删掉文件后 3s 内生效（不再进程内永久�
   assert.equal(health.isCooling(KEY_A), false, "删掉账本文件必须真的生效");
 });
 
+test("并发闸：排队超过 maxWaitMs 就放行（超发），不把请求拖到被宿主掐断", async () => {
+  const gate = createGate(1);
+  const held = await gate.acquire();
+  const queued = gate.acquire(undefined, { maxWaitMs: 20 });
+  const release2 = await queued; // 槽位被占着，但 20ms 后必须放行
+  assert.equal(gate.stats.active, 2, "超发后 active 允许超过 limit");
+  assert.equal(gate.stats.overcommitted, 1);
+  release2();
+  held();
+  assert.equal(gate.stats.active, 0);
+});
+
+test("并发闸：放行后原本的排队者仍能拿到槽位（不会漏唤醒）", async () => {
+  const gate = createGate(1);
+  const held = await gate.acquire();
+  const fast = gate.acquire(undefined, { maxWaitMs: 10 }); // 超发
+  const normal = gate.acquire(); // 不设超时，只能等真槽位
+  const r1 = await fast;
+  r1();
+  held();
+  const r2 = await normal; // held + r1 都释放后，队首必须被唤醒
+  assert.equal(gate.stats.active, 1);
+  r2();
+  assert.equal(gate.stats.active, 0);
+});
+
 test("options 收口：maxInflight / busyRetry / busyRetryBaseMs 非法值按默认收回", () => {
   const { readOptions } = _internal;
   assert.equal(readOptions({}).maxInflight, 8);
@@ -257,4 +283,7 @@ test("options 收口：maxInflight / busyRetry / busyRetryBaseMs 非法值按默
   assert.equal(readOptions({ maxInflight: 0 }).maxInflight, 0, "0 = 关掉并发闸");
   assert.equal(readOptions({ busyRetry: 99 }).busyRetry, 6);
   assert.equal(readOptions({ busyRetryBaseMs: "abc" }).busyRetryBaseMs, 2000);
+  assert.equal(readOptions({}).queueMaxWaitMs, 45_000);
+  assert.equal(readOptions({ queueMaxWaitMs: -5 }).queueMaxWaitMs, 0);
+  assert.equal(readOptions({ queueMaxWaitMs: 9_999_999 }).queueMaxWaitMs, 300_000);
 });
